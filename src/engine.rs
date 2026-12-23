@@ -10663,6 +10663,97 @@ impl VerifiedProgram {
     }
 }
 
+/// Immutable, unforgeable pre-verified Tier 2 L1-tile execution plan.
+///
+/// Constructed exclusively via [`VerifiedTier2Plan::prepare`], which runs
+/// [`verify_program`], rejects structured control/locals, computes live nodes,
+/// and builds the L1 tile plan once. All fields are private and the owned
+/// [`RulProgram`] is never mutably exposed, so static verification cannot be
+/// invalidated after construction. Every [`execute`](Self::execute) and
+/// [`execute_with_zonemap`](Self::execute_with_zonemap) call still enforces
+/// runtime input bounds via `validate_inputs`.
+#[derive(Debug, Clone)]
+pub struct VerifiedTier2Plan {
+    program: RulProgram,
+    plan: L1TilePlan,
+    prepare_verify_ns: u64,
+}
+
+impl VerifiedTier2Plan {
+    /// Verifies `program` once, computes live nodes, and compiles the Tier 2
+    /// L1-cache tile plan.
+    ///
+    /// # Errors
+    /// Returns [`ExecError::VerificationFailed`] if static verification fails,
+    /// or [`ExecError::UnsupportedInColumnarTier`] if the program uses
+    /// structured control/locals or is not eligible for L1 tile fusion.
+    pub fn prepare(program: RulProgram) -> Result<Self, ExecError> {
+        let t_verify = monotonic_now();
+        verify_program(&program).map_err(ExecError::VerificationFailed)?;
+        let prepare_verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        if program.uses_structured_control_or_locals() {
+            return Err(ExecError::UnsupportedInColumnarTier);
+        }
+
+        let live = compute_live_nodes(&program);
+        let plan =
+            build_l1_tile_plan(&program, &live).ok_or(ExecError::UnsupportedInColumnarTier)?;
+
+        Ok(Self {
+            program,
+            plan,
+            prepare_verify_ns,
+        })
+    }
+
+    /// Returns a read-only reference to the verified [`RulProgram`].
+    #[must_use]
+    pub fn program(&self) -> &RulProgram {
+        &self.program
+    }
+
+    /// Returns the static verification time recorded during [`Self::prepare`], in nanoseconds.
+    #[must_use]
+    pub fn prepare_verify_ns(&self) -> u64 {
+        self.prepare_verify_ns
+    }
+
+    /// Executes the pre-verified Tier 2 plan against `inputs`.
+    ///
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError`] if input validation or tile execution fails.
+    pub fn execute(&self, inputs: &[&[f64]]) -> Result<ExecutionReport, ExecError> {
+        self.execute_with_zonemap(inputs, None)
+    }
+
+    /// Executes the pre-verified Tier 2 plan with an optional [`ArenaZoneMap`] on `Arena(0)`.
+    ///
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError`] if input validation or tile execution fails.
+    pub fn execute_with_zonemap(
+        &self,
+        inputs: &[&[f64]],
+        zonemap_a0: Option<&ArenaZoneMap>,
+    ) -> Result<ExecutionReport, ExecError> {
+        let elements_processed = validate_inputs(&self.program, inputs)?;
+
+        let t_exec = monotonic_now();
+        let scalar_out = execute_l1_tile_plan(&self.program, inputs, &self.plan, zonemap_a0)?;
+        let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        Ok(ExecutionReport {
+            output: RuntimeValue::Scalar(scalar_out),
+            output_bytes: None,
+            telemetry: build_telemetry(0, exec_ns, elements_processed, 0),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReductionKind {
     Sum,
@@ -12992,5 +13083,103 @@ mod tier0_ffi_bridge_tests {
                 (if want_out { 4 } else { 0 }) | (if want_in { 1 } else { 0 })
             );
         }
+    }
+
+    #[test]
+    fn test_verified_tier2_plan_bit_exact_parity_bounds_and_zero_verify_ns() -> Result<(), String> {
+        use crate::bytecode::{ScheduleHint, TypeLane, CAP_NONE};
+        use crate::transpiler::SymbolicGraphBuilder;
+
+        let n = 1_000u32;
+        let mut b = SymbolicGraphBuilder::new(CAP_NONE);
+        let a0 = b.add_arena(n, TypeLane::F64X8, false);
+        let sched = ScheduleHint::fused_simd(1);
+        let _ = b.emit_arena_input("$amount", a0, 1, sched);
+        let _ = b.emit_const_f64("$thr", 500.0, sched);
+        let _ = b.emit_binary_op(
+            "$mask",
+            Opcode::CmpGt,
+            TypeLane::MASKX8,
+            "$amount",
+            "$thr",
+            sched,
+        );
+        let _ = b.emit_binary_op(
+            "$sel",
+            Opcode::SelectZero,
+            TypeLane::F64X8,
+            "$mask",
+            "$amount",
+            sched,
+        );
+        let _ = b.emit_unary_op(
+            "$sum",
+            Opcode::ReduceSum,
+            TypeLane::F64_SCALAR,
+            "$sel",
+            sched,
+        );
+        let prog = b
+            .finish("$sum")
+            .map_err(|e| format!("build filter-agg failed: {e:?}"))?;
+
+        let data: Vec<f64> = (0..n as usize).map(|i| ((i * 73) % 1000) as f64).collect();
+        let baseline = execute_tier2_fused(&prog, &[&data])
+            .map_err(|e| format!("baseline execute_tier2_fused failed: {e:?}"))?;
+
+        let plan = VerifiedTier2Plan::prepare(prog.clone())
+            .map_err(|e| format!("VerifiedTier2Plan::prepare failed: {e:?}"))?;
+        let prepared_rep = plan
+            .execute(&[&data])
+            .map_err(|e| format!("VerifiedTier2Plan::execute failed: {e:?}"))?;
+
+        // Bit-exact parity with execute_tier2_fused.
+        match (&baseline.output, &prepared_rep.output) {
+            (RuntimeValue::Scalar(a), RuntimeValue::Scalar(b_val)) => {
+                assert_eq!(
+                    a.to_bits(),
+                    b_val.to_bits(),
+                    "VerifiedTier2Plan must be bit-identical to execute_tier2_fused"
+                );
+            }
+            _ => return Err("expected scalar outputs".to_string()),
+        }
+        // verify_ns == 0 on prepared execution.
+        assert_eq!(prepared_rep.telemetry.verify_ns, 0);
+        assert_eq!(prepared_rep.telemetry.elements_processed, n as usize);
+
+        // Zonemap parity.
+        let zm = ArenaZoneMap::build(&data);
+        let base_zm = execute_tier2_with_zonemap(&prog, &[&data], Some(&zm))
+            .map_err(|e| format!("baseline zonemap failed: {e:?}"))?;
+        let prep_zm = plan
+            .execute_with_zonemap(&[&data], Some(&zm))
+            .map_err(|e| format!("prepared zonemap failed: {e:?}"))?;
+        match (&base_zm.output, &prep_zm.output) {
+            (RuntimeValue::Scalar(a), RuntimeValue::Scalar(b_val)) => {
+                assert_eq!(a.to_bits(), b_val.to_bits());
+            }
+            _ => return Err("expected scalar zonemap outputs".to_string()),
+        }
+        assert_eq!(prep_zm.telemetry.verify_ns, 0);
+
+        // Runtime bounds rejection on short input slice.
+        let short = data
+            .get(..500)
+            .ok_or_else(|| "expected >= 500 elements".to_string())?;
+        let short_err = plan.execute(&[short]);
+        assert!(
+            matches!(short_err, Err(ExecError::ArenaLengthMismatch { .. })),
+            "short input must be rejected, got {short_err:?}"
+        );
+
+        // Missing arena rejection.
+        let missing_err = plan.execute(&[]);
+        assert!(
+            matches!(missing_err, Err(ExecError::MissingArenaInput(_))),
+            "missing arena must be rejected, got {missing_err:?}"
+        );
+
+        Ok(())
     }
 }
