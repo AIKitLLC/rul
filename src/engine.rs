@@ -10743,7 +10743,8 @@ impl VerifiedTier2Plan {
         let elements_processed = validate_inputs(&self.program, inputs)?;
 
         let t_exec = monotonic_now();
-        let scalar_out = execute_l1_tile_plan(&self.program, inputs, &self.plan, &[zonemap_a0], &[])?;
+        let scalar_out =
+            execute_l1_tile_plan(&self.program, inputs, &self.plan, &[zonemap_a0], &[])?;
         let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         Ok(ExecutionReport {
