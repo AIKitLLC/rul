@@ -2,6 +2,23 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## Rattle/AnTT-aligned assurance preview (unreleased)
+
+Rattle feasibility assessment and first incremental assurance integration, with **zero `.rl` binary format changes**, `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.
+
+### Added
+- **Deterministic `rul attest` assurance reports ([`src/assurance.rs`](src/assurance.rs), [`src/bin/rul.rs`](src/bin/rul.rs), [`src/v14_assurance_tests.rs`](src/v14_assurance_tests.rs), [`tests/cli_attest_v14.rs`](tests/cli_attest_v14.rs))**:
+  - Added `rul::assurance::{AssuranceMode, AssuranceReport, RUNTIME_CLAIMS, FORMAL_MODELS}` and `rul attest [--module|--shared] [--json] [--output <path>] [file]`, reusing the production `verify_program` / `verify_module` / `verify_shared_library` entry points without duplicating verification.
+  - Reports are deterministic, time-free, and bind to the canonical `.rl` image with SHA-256 plus the existing `graph_hash`, counts, capability mask, verified summary, explicit cost status (`bounded`, `unbounded-cap-diverge`, `deferred-module`, `unavailable`), runtime claims, `not_claimed`, and `trusted_base` sections.
+  - Added `rul attest --verify <report> [--module|--shared] [file]` to re-run verification and fail closed unless the saved canonical JSON report matches byte-for-byte (tampered reports, wrong mode, or stale tool version are rejected).
+- **AnTT abstract safety models from Rattle's proof assistant ([`formal/rul-assurance/`](formal/rul-assurance/), [`scripts/check_rattle_models.sh`](scripts/check_rattle_models.sh), [`.github/workflows/rattle-assurance.yml`](.github/workflows/rattle-assurance.yml))**:
+  - Added a standalone AnTT project with abstract models for SSA edge topology, bounds-check reflection, capability gating/subset/grant monotonicity, and token-version bump/stale-version rejection.
+  - Added a manually dispatchable, path-filtered CI job that checks out `anthropics/rattle` at commit `3237c1496bb7566637d2bacf51c67d8c984d4e56`, builds its AnTT checker with the pinned Rust nightly, and checks the models with `--no-cache`.
+- **Feasibility/comparison documentation ([`docs/RATTLE_FEASIBILITY.md`](docs/RATTLE_FEASIBILITY.md))**:
+  - Documented why Rattle cannot replace Rul's compiler/backends at this snapshot, the candidate paths compared, what the AnTT models do and do not establish, and the trust boundary.
+
+---
+
 ## [1.3.2] — 2026-12-23
 
 Stabilization, columnar analytics, and MCP protocol release on top of `v1.3.1`: adds multi-column `ArenaZoneMap` predicate pruning with opt-in per-tile Bloom filters (`#99`, `#108`), `Sync` per-tile `TileDecodeProvider` on `VerifiedProgram` (`#115`), `stdlib/group_by.rul` (17th stdlib module / 20 embedded MCP resources) plus pair-emitting hash join and constant-set membership CAS primitives (`#101`, `#105`, `#107`), `rul-mcp` protocol negotiation, `server/discover`, tool annotations, and cache hints (`#116`), non-gating Benchmarks CI and release-gate isolation (`#104`, `#106`, `#118`), and fixes for non-blocking `SysConnect` `-EINPROGRESS` across all backends (`#119`), canonical decompiler `output <idx>` and symbolic names (`#109`, `#111`), `hash_join_sum_i64` key mixing (`#112`), OpenSSL error-queue draining in `stdlib/tls.rul` (`bf422e1`), and `rul-bench` parity (`#114`). **Zero `.rl` binary format changes** (`v1.0` `minor = 0` and `v1.1` `minor = 1` unchanged), no new opcode, `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.
